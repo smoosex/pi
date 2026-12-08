@@ -459,6 +459,8 @@ export class AgentSession {
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
+	private _lastAutoCompactionError: string | undefined = undefined;
+	private _runCompactionFailed = false;
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
@@ -867,7 +869,12 @@ export class AgentSession {
 		if (!model || isVirtualModel(model) || !this._exceedsCompactionThreshold(model, projection)) {
 			return { ...context, messages: projection.messages };
 		}
+		this._lastAutoCompactionError = undefined;
 		await this._runAutoCompaction("threshold", false);
+		if (this._lastAutoCompactionError !== undefined) {
+			this._runCompactionFailed = true;
+			throw new Error(this._lastAutoCompactionError);
+		}
 		return { ...context, messages: this.sessionManager.buildSessionProjection().messages };
 	}
 
@@ -923,7 +930,12 @@ export class AgentSession {
 			// The route stands: the router already decided this request. The state entry does not change
 			// the projection.
 			if (this._exceedsCompactionThreshold(route.model, projection)) {
+				this._lastAutoCompactionError = undefined;
 				await this._runAutoCompaction("threshold", false);
+				if (this._lastAutoCompactionError !== undefined) {
+					this._runCompactionFailed = true;
+					throw new Error(this._lastAutoCompactionError);
+				}
 				({ previous, context } = await prepare());
 			}
 			return { ...previous, context, model: route.model, thinkingLevel: route.thinkingLevel };
@@ -1289,7 +1301,7 @@ export class AgentSession {
 	};
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
-		if (this._agentRunAbortRequested) return false;
+		if (this._agentRunAbortRequested || this._runCompactionFailed) return false;
 		const settings = this.settingsManager.getRetrySettings();
 		if (!settings.enabled || this._retryAttempt >= settings.maxRetries) {
 			return false;
@@ -1981,11 +1993,13 @@ export class AgentSession {
 	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
+		this._runCompactionFailed = false;
 		let messages: AgentMessage[];
 		try {
 			messages = await this._prepareRun(trigger);
 		} catch (error) {
 			this._isAgentRunActive = false;
+			this._runCompactionFailed = false;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
 			this._resolveIdleWaitIfIdle();
@@ -2018,6 +2032,7 @@ export class AgentSession {
 		} finally {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = undefined;
+			this._runCompactionFailed = false;
 			this._runSystemPromptOptions = undefined;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
@@ -2036,7 +2051,11 @@ export class AgentSession {
 		// The starting message is sent below, so do not call agent.continue() here.
 		const lastAssistant = this._findLastAssistantMessage();
 		if (lastAssistant) {
+			this._lastAutoCompactionError = undefined;
 			await this._checkCompaction(lastAssistant, false);
+			if (this._lastAutoCompactionError !== undefined) {
+				throw new Error(this._lastAutoCompactionError);
+			}
 		}
 
 		const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
@@ -2091,6 +2110,7 @@ export class AgentSession {
 			this._finishCancelledRetry();
 			return false;
 		}
+		if (this._runCompactionFailed) return false;
 		if (!message) return this.agent.hasQueuedMessages();
 
 		if (this._isRetryableError(message) && (await this._prepareRetry(message))) {
@@ -3314,6 +3334,7 @@ export class AgentSession {
 	 * @returns Whether the post-run loop should call `agent.continue()`
 	 */
 	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+		this._lastAutoCompactionError = undefined;
 		const model = this.model;
 		const settings = this.settingsManager.getCompactionSettings(model);
 		let abortController: AbortController | undefined;
@@ -3437,6 +3458,9 @@ export class AgentSession {
 					: reason === "overflow"
 						? `Context overflow recovery failed: ${message}`
 						: `Auto-compaction failed: ${message}`;
+				if (errorMessage !== undefined) {
+					this._lastAutoCompactionError = errorMessage;
+				}
 				this._emit({
 					type: "compaction_end",
 					reason,

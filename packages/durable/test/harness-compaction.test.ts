@@ -2692,3 +2692,70 @@ describe("pi.live migrations", () => {
 		await session.close(context);
 	});
 });
+
+describe("chunked summarization", () => {
+	it("folds oversized history across multiple chunks after switching to a smaller-window model", async () => {
+		const setup = chatSetup({
+			models: [
+				{ id: "large", contextWindow: 100_000, maxTokens: 4_000 },
+				{ id: "small", contextWindow: 5_000, maxTokens: 1_000 },
+			],
+		});
+		const chat = await open({}, setup);
+		await chat.root.configure({ model: { provider: "faux", modelId: "large" } }, context);
+		chat.setup.settings.compaction = {
+			enabled: true,
+			reserveTokens: 1_000,
+			keepRecentTokens: 200,
+			backgroundTokens: 0,
+		};
+
+		for (let i = 0; i < 4; i++) {
+			await turn(chat, text(`u${i}`, 1_200), text(`a${i}`, 1_200));
+		}
+
+		await chat.root.configure({ model: { provider: "faux", modelId: "small" } }, context);
+		let chunkCount = 0;
+		for (let i = 0; i < 8; i++) {
+			chat.faux.summaries.push(() => summary(`CHUNK-${++chunkCount}`));
+		}
+		chat.faux.agent.push(answer("small answer"));
+
+		const input = await chat.root.submit({ type: "input", content: "continue on small" }, context);
+		expect((await input.wait(context)).status).toBe("done");
+
+		expect(chat.faux.summaryRequests.length).toBeGreaterThanOrEqual(2);
+		expect(userText(chat.faux.summaryRequests[0]!.messages[1])).not.toContain("<previous-summary>");
+		expect(userText(chat.faux.summaryRequests[1]!.messages[1])).toContain(
+			"<previous-summary>\nCHUNK-1\n</previous-summary>",
+		);
+		expect(firstUserText(chat.faux.agentRequests.at(-1)!.messages)).toContain(`CHUNK-${chunkCount}`);
+		expect((await kinds(chat.root)).filter((kind) => kind === "pi.compaction")).toHaveLength(1);
+		await chat.harness.close(context);
+	});
+
+	it("halves the chunk cap when a summary request overflows despite fitting the char estimate", async () => {
+		const chat = await open({ contextWindow: 100_000 });
+		chat.setup.settings.compaction = { ...MANUAL, keepRecentTokens: 50 };
+		await turn(chat, `dense-1:${"中".repeat(5_000)}`, "ok-1");
+		await turn(chat, `dense-2:${"中".repeat(5_000)}`, "ok-2");
+		await turn(chat, text("recent", 100), "ok-3");
+
+		let succeeded = 0;
+		for (let i = 0; i < 8; i++) {
+			chat.faux.summaries.push((request) => {
+				const prompt = userText(request.messages[1]);
+				if (prompt.length > 7_000) return failure("prompt is too long");
+				return summary(`HALVED-${++succeeded}`);
+			});
+		}
+
+		const outcome = await result(chat, await chat.root.compact(undefined, context));
+		expect(outcome.status).toBe("completed");
+		expect(chat.faux.summaryRequests.length).toBeGreaterThanOrEqual(3);
+		expect(userText(chat.faux.summaryRequests[0]!.messages[1]).length).toBeGreaterThan(7_000);
+		expect(chat.faux.summaryRequests.slice(1).every((req) => userText(req.messages[1]).length <= 7_000)).toBe(true);
+		expect(firstUserText((await chat.root.context(context)).messages)).toContain(`HALVED-${succeeded}`);
+		await chat.harness.close(context);
+	});
+});

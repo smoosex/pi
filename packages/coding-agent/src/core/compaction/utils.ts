@@ -118,7 +118,7 @@ function truncateForSummary(text: string, maxChars: number): string {
  * summarization request larger than the context it summarizes. Visible text,
  * tool calls, and tool results record what happened.
  */
-export function serializeConversation(messages: Message[]): string {
+export function serializeConversationParts(messages: Message[]): string[] {
 	const parts: string[] = [];
 
 	for (const msg of messages) {
@@ -152,7 +152,11 @@ export function serializeConversation(messages: Message[]): string {
 		}
 	}
 
-	return parts.join("\n\n");
+	return parts;
+}
+
+export function serializeConversation(messages: Message[]): string {
+	return serializeConversationParts(messages).join("\n\n");
 }
 
 // ============================================================================

@@ -9,6 +9,7 @@ import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-a
 import {
 	contentText,
 	getCurrentSystemMessage,
+	isContextOverflow,
 	normalizeContext,
 	type RetryCallbacks,
 	type RetryPolicy,
@@ -33,6 +34,7 @@ import {
 	type SessionProjection,
 	sessionEntryToContextMessages,
 } from "../session-manager.ts";
+import { sliceHead } from "../tools/truncate.ts";
 import { combineUsage } from "../usage-totals.ts";
 import {
 	computeFileLists,
@@ -41,7 +43,7 @@ import {
 	type FileOperations,
 	formatFileOperations,
 	SUMMARIZATION_SYSTEM_PROMPT,
-	serializeConversation,
+	serializeConversationParts,
 } from "./utils.ts";
 
 // ============================================================================
@@ -694,12 +696,142 @@ function buildSummarizationContext(promptText: string): TranscriptContext {
 	});
 }
 
+// Aligns with clampMaxTokensToContext (3.5 chars/token) while keeping room for the summary
+// response and tokenizer variance on real context windows.
+const SUMMARY_CHARS_PER_TOKEN = 3.5;
+const MIN_RESERVE_WINDOW = 4096;
+const LARGE_WINDOW_SAFETY_THRESHOLD = 32_768;
+const SUMMARY_SAFETY_RATIO = 0.1;
+const MIN_CHUNK_BODY_TOKENS = 256;
+const MIN_OVERFLOW_SPLIT_CHARS = 4096;
+const MAX_OVERFLOW_SPLITS = 16;
+
+function estimateSummaryTextTokens(text: string): number {
+	return Math.ceil(text.length / SUMMARY_CHARS_PER_TOKEN);
+}
+
+function getSummarizationInputBudget(contextWindow: number, reserveTokens: number | undefined): number | undefined {
+	if (contextWindow < MIN_RESERVE_WINDOW) return undefined;
+	const outputReserve = Math.min(
+		reserveTokens ?? DEFAULT_COMPACTION_SETTINGS.reserveTokens,
+		Math.floor(contextWindow * 0.25),
+	);
+	const safetyMargin =
+		contextWindow >= LARGE_WINDOW_SAFETY_THRESHOLD ? Math.ceil(contextWindow * SUMMARY_SAFETY_RATIO) : 0;
+	return Math.max(1, contextWindow - safetyMargin - outputReserve);
+}
+
+function takeSummaryChunk(remaining: string[], maxBodyChars: number): string[] {
+	if (!Number.isFinite(maxBodyChars)) {
+		return remaining.splice(0);
+	}
+	const first = remaining[0];
+	if (first.length > maxBodyChars) {
+		const head = sliceHead(first, maxBodyChars) || sliceHead(first, 2);
+		const tail = first.slice(head.length);
+		if (tail.length > 0) {
+			remaining[0] = tail;
+		} else {
+			remaining.shift();
+		}
+		return [head];
+	}
+	const chunk: string[] = [];
+	let chars = 0;
+	while (remaining.length > 0) {
+		const next = remaining[0];
+		const nextChars = chunk.length === 0 ? next.length : chars + 2 + next.length;
+		if (nextChars > maxBodyChars) break;
+		chunk.push(remaining.shift()!);
+		chars = nextChars;
+	}
+	return chunk;
+}
+
+/**
+ * Summarize serialized conversation parts, folding in chunks when the text exceeds the model's
+ * input budget or triggers a provider context overflow (e.g. CJK/code token underestimation).
+ */
+async function summarizeSerializedParts(options: {
+	parts: string[];
+	model: Model<any>;
+	reserveTokens: number | undefined;
+	previousSummary: string | undefined;
+	label: string;
+	buildPrompt: (conversationText: string, previousSummary: string | undefined) => string;
+	completionOptions: SimpleStreamOptions;
+	streamFn?: StreamFn;
+	retry?: RetryPolicy;
+	callbacks?: RetryCallbacks;
+}): Promise<{ text: string; usage: Usage }> {
+	const { parts, model, reserveTokens, label, buildPrompt, completionOptions, streamFn, retry, callbacks } = options;
+	const inputBudget = getSummarizationInputBudget(model.contextWindow, reserveTokens);
+	const systemTokens = estimateSummaryTextTokens(SUMMARIZATION_SYSTEM_PROMPT);
+	const remaining = parts.length > 0 ? [...parts] : [""];
+
+	let rollingSummary = options.previousSummary;
+	let totalUsage: Usage | undefined;
+	let adaptiveMaxBodyChars = Number.POSITIVE_INFINITY;
+	let overflowSplits = 0;
+
+	while (remaining.length > 0) {
+		let maxBodyChars = adaptiveMaxBodyChars;
+		if (inputBudget !== undefined) {
+			const overheadTokens = systemTokens + estimateSummaryTextTokens(buildPrompt("", rollingSummary));
+			const bodyBudget = inputBudget - overheadTokens;
+			if (bodyBudget >= MIN_CHUNK_BODY_TOKENS) {
+				maxBodyChars = Math.min(maxBodyChars, Math.floor(bodyBudget * SUMMARY_CHARS_PER_TOKEN));
+			}
+		}
+
+		const chunk = takeSummaryChunk(remaining, maxBodyChars);
+		const chunkText = chunk.join("\n\n");
+		const response = await completeSummarization(
+			model,
+			buildSummarizationContext(buildPrompt(chunkText, rollingSummary)),
+			completionOptions,
+			streamFn,
+			retry,
+			callbacks,
+		);
+
+		const contextWindow = model.contextWindow > 0 ? model.contextWindow : undefined;
+		if (
+			isContextOverflow(response, contextWindow) &&
+			overflowSplits < MAX_OVERFLOW_SPLITS &&
+			chunkText.length > MIN_OVERFLOW_SPLIT_CHARS &&
+			!completionOptions.signal?.aborted
+		) {
+			overflowSplits++;
+			adaptiveMaxBodyChars = Math.min(
+				adaptiveMaxBodyChars,
+				Math.max(MIN_OVERFLOW_SPLIT_CHARS, Math.floor(chunkText.length / 2)),
+			);
+			remaining.unshift(...chunk);
+			continue;
+		}
+
+		const failure = getSummarizationFailure(response, label);
+		if (failure) {
+			throw new Error(failure);
+		}
+		if (response.content.some((block) => block.type === "toolCall")) {
+			throw new Error(`${label} attempted to call a tool`);
+		}
+
+		rollingSummary = contentText(response.content);
+		totalUsage = totalUsage ? combineUsage(totalUsage, response.usage) : response.usage;
+	}
+
+	return { text: rollingSummary ?? "", usage: totalUsage! };
+}
+
 /** Generate or update a conversation summary and return its provider usage. */
 export async function generateSummaryWithUsage(
 	currentMessages: AgentMessage[],
 	model: Model<any>,
-	// Unused. Kept for existing callers; summaries use the model's output limit (#9512).
-	_reserveTokens: number | undefined,
+	// Used only to size chunked input budgets; output uses the model's limit (#9512).
+	reserveTokens: number | undefined,
 	apiKey: string | undefined,
 	headers?: Record<string, string>,
 	signal?: AbortSignal,
@@ -712,46 +844,32 @@ export async function generateSummaryWithUsage(
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
 ): Promise<{ text: string; usage: Usage }> {
-	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
-	}
-
-	// Serialize conversation to text so model doesn't try to continue it
-	// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
 	const llmMessages = convertToLlm(currentMessages);
-	const conversationText = serializeConversation(llmMessages);
-
-	// Build the prompt with conversation wrapped in tags
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (previousSummary) {
-		promptText += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
-	}
-	promptText += basePrompt;
-
+	const parts = serializeConversationParts(llmMessages);
 	const completionOptions = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
 
-	const response = await completeSummarization(
+	return summarizeSerializedParts({
+		parts,
 		model,
-		buildSummarizationContext(promptText),
+		reserveTokens,
+		previousSummary,
+		label: "Summarization",
+		buildPrompt: (conversationText, priorSummary) => {
+			let basePrompt = priorSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+			if (customInstructions) {
+				basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+			}
+			let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+			if (priorSummary) {
+				promptText += `<previous-summary>\n${priorSummary}\n</previous-summary>\n\n`;
+			}
+			return promptText + basePrompt;
+		},
 		completionOptions,
 		streamFn,
 		retry,
 		callbacks,
-	);
-
-	const failure = getSummarizationFailure(response, "Summarization");
-	if (failure) {
-		throw new Error(failure);
-	}
-	if (response.content.some((block) => block.type === "toolCall")) {
-		throw new Error("Summarization attempted to call a tool");
-	}
-
-	const textContent = contentText(response.content);
-
-	return { text: textContent, usage: response.usage };
+	});
 }
 
 // ============================================================================
@@ -986,7 +1104,7 @@ export async function compact(
 			const historyResult = await generateSummaryWithUsage(
 				messagesToSummarize,
 				model,
-				undefined,
+				preparation.settings.reserveTokens,
 				apiKey,
 				headers,
 				signal,
@@ -1005,6 +1123,7 @@ export async function compact(
 		const turnPrefixResult = await generateTurnPrefixSummary(
 			turnPrefixMessages,
 			model,
+			preparation.settings.reserveTokens,
 			apiKey,
 			headers,
 			env,
@@ -1024,7 +1143,7 @@ export async function compact(
 		const result = await generateSummaryWithUsage(
 			messagesToSummarize,
 			model,
-			undefined,
+			preparation.settings.reserveTokens,
 			apiKey,
 			headers,
 			signal,
@@ -1064,6 +1183,7 @@ export async function compact(
 async function generateTurnPrefixSummary(
 	messages: AgentMessage[],
 	model: Model<any>,
+	reserveTokens: number | undefined,
 	apiKey: string | undefined,
 	headers?: Record<string, string>,
 	env?: Record<string, string>,
@@ -1076,31 +1196,30 @@ async function generateTurnPrefixSummary(
 	customInstructions?: string,
 ): Promise<{ text: string; usage: Usage }> {
 	const llmMessages = convertToLlm(messages);
-	const conversationText = serializeConversation(llmMessages);
-	let promptText = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-	if (customInstructions) {
-		promptText = `${promptText}\n\nAdditional focus: ${customInstructions}`;
-	}
+	const parts = serializeConversationParts(llmMessages);
+	const completionOptions = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
 
-	const response = await completeSummarization(
+	return summarizeSerializedParts({
+		parts,
 		model,
-		buildSummarizationContext(promptText),
-		createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId),
+		reserveTokens,
+		previousSummary: undefined,
+		label: "Turn prefix summarization",
+		buildPrompt: (conversationText, priorSummary) => {
+			let promptText = `# Conversation\n${conversationText}\n\n`;
+			if (priorSummary) {
+				promptText += `<previous-summary>\n${priorSummary}\n</previous-summary>\n\n# Instructions\nUpdate the previous checkpoint summary with the new conversation messages above while preserving earlier request context and progress.\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+			} else {
+				promptText += `# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+			}
+			if (customInstructions) {
+				promptText = `${promptText}\n\nAdditional focus: ${customInstructions}`;
+			}
+			return promptText;
+		},
+		completionOptions,
 		streamFn,
 		retry,
 		callbacks,
-	);
-
-	const failure = getSummarizationFailure(response, "Turn prefix summarization");
-	if (failure) {
-		throw new Error(failure);
-	}
-	if (response.content.some((block) => block.type === "toolCall")) {
-		throw new Error("Turn prefix summarization attempted to call a tool");
-	}
-
-	return {
-		text: contentText(response.content),
-		usage: response.usage,
-	};
+	});
 }

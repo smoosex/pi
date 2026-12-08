@@ -1,6 +1,7 @@
 import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import {
 	type AssistantMessage,
+	contentText,
 	createAssistantMessageEventStream,
 	fauxAssistantMessage,
 	fauxToolCall,
@@ -1014,5 +1015,233 @@ describe("AgentSession compaction characterization", () => {
 
 		expect(belowThresholdSpy).not.toHaveBeenCalled();
 		expect(disabledSpy).not.toHaveBeenCalled();
+	});
+
+	it("chunks oversized history when switching from a large-window model to a smaller-window model", async () => {
+		const harness = await createHarness({
+			models: [
+				{ id: "large", contextWindow: 100_000, maxTokens: 4_000 },
+				{ id: "small", contextWindow: 5_000, maxTokens: 1_000 },
+			],
+			settings: { compaction: { enabled: true, reserveTokens: 1_000, keepRecentTokens: 200 } },
+		});
+		harnesses.push(harness);
+
+		const largeModel = harness.getModel("large")!;
+		const now = Date.now() - 10_000;
+		for (let i = 0; i < 4; i++) {
+			harness.sessionManager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: `turn-${i}-user:${"a".repeat(3_500)}` }],
+				timestamp: now + i * 2,
+			});
+			const reply: AssistantMessage = {
+				...fauxAssistantMessage(`turn-${i}-assistant:${"b".repeat(3_500)}`, { timestamp: now + i * 2 + 1 }),
+				api: largeModel.api,
+				provider: largeModel.provider,
+				model: largeModel.id,
+				usage: createUsage(8_000),
+			};
+			harness.sessionManager.appendMessage(reply);
+		}
+		harness.sessionManager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "recent-user" }],
+			timestamp: now + 100,
+		});
+		harness.sessionManager.appendMessage({
+			...fauxAssistantMessage("recent-assistant", { timestamp: now + 101 }),
+			api: largeModel.api,
+			provider: largeModel.provider,
+			model: largeModel.id,
+			usage: createUsage(8_500),
+		});
+		harness.session.agent.state.messages = harness.sessionManager.buildSessionContext().messages;
+
+		await harness.session.setModel(harness.getModel("small")!);
+
+		const summaryPrompts: string[] = [];
+		const mainPrompts: string[] = [];
+		harness.setResponses(
+			Array.from({ length: 10 }, () => (context: TranscriptContext) => {
+				const sys = getCurrentSystemPrompt(context.messages);
+				if (sys.startsWith("You are a context summarization assistant")) {
+					const prompt = contentText(context.messages.find((m) => m.role === "user")!.content);
+					summaryPrompts.push(prompt);
+					return {
+						...fauxAssistantMessage(`chunk-summary-${summaryPrompts.length}`),
+						usage: createUsage(100),
+					};
+				}
+				mainPrompts.push(JSON.stringify(context.messages));
+				return fauxAssistantMessage("answered on small");
+			}),
+		);
+
+		await harness.session.prompt("continue on small");
+
+		expect(summaryPrompts.length).toBeGreaterThanOrEqual(2);
+		expect(summaryPrompts[0]).not.toContain("<previous-summary>");
+		expect(summaryPrompts[1]).toContain("<previous-summary>\nchunk-summary-1\n</previous-summary>");
+		expect(mainPrompts).toHaveLength(1);
+		expect(mainPrompts[0]).toContain(`chunk-summary-${summaryPrompts.length}`);
+		expect(harness.session.getLastAssistantText()).toBe("answered on small");
+
+		const compactions = harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction");
+		expect(compactions).toHaveLength(1);
+		if (compactions[0]?.type === "compaction") {
+			// Total input tokens across all chunked summarization calls should cover the oversized history (> 5k window).
+			expect(compactions[0].usage?.input).toBeGreaterThan(5_000);
+		}
+	});
+
+	it("splits a summary chunk in half when the provider still reports context overflow", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 100_000, maxTokens: 2_000 }],
+			settings: { compaction: { enabled: true, keepRecentTokens: 10 } },
+		});
+		harnesses.push(harness);
+
+		const model = harness.getModel();
+		const now = Date.now() - 5_000;
+		// Fits the 100k chars/3.5 budget in one request, but exceeds the simulated 7k provider cap (> 4096 chars).
+		for (let i = 0; i < 2; i++) {
+			harness.sessionManager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: `dense-${i}:${"中".repeat(5_000)}` }],
+				timestamp: now + i * 2,
+			});
+			harness.sessionManager.appendMessage({
+				...fauxAssistantMessage(`reply-${i}`, { timestamp: now + i * 2 + 1 }),
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: createUsage(1_000),
+			});
+		}
+		// Kept verbatim so both dense turns land in messagesToSummarize.
+		harness.sessionManager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "recent-turn-".padEnd(100, "r") }],
+			timestamp: now + 100,
+		});
+		harness.sessionManager.appendMessage({
+			...fauxAssistantMessage("recent-reply", { timestamp: now + 101 }),
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: createUsage(1_200),
+		});
+		harness.session.agent.state.messages = harness.sessionManager.buildSessionContext().messages;
+
+		const promptLengths: number[] = [];
+		harness.setResponses(
+			Array.from({ length: 10 }, () => (context: TranscriptContext) => {
+				const prompt = contentText(context.messages.find((m) => m.role === "user")!.content);
+				promptLengths.push(prompt.length);
+				if (prompt.length > 7_000) {
+					return fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" });
+				}
+				return fauxAssistantMessage(`folded-${promptLengths.length}`);
+			}),
+		);
+
+		const result = await harness.session.compact();
+
+		expect(promptLengths.length).toBeGreaterThanOrEqual(3);
+		expect(promptLengths[0]).toBeGreaterThan(7_000);
+		expect(promptLengths.slice(1).every((len) => len <= 7_000)).toBe(true);
+		expect(result.summary).toBe(`folded-${promptLengths.length}`);
+	});
+
+	it("aborts sending when pre-prompt compaction fails instead of sending the oversized context", async () => {
+		const harness = await createHarness({
+			models: [
+				{ id: "large", contextWindow: 100_000, maxTokens: 4_000 },
+				{ id: "small", contextWindow: 5_000, maxTokens: 1_000 },
+			],
+			settings: {
+				compaction: { enabled: true, reserveTokens: 500, keepRecentTokens: 10 },
+				retry: { enabled: false },
+			},
+		});
+		harnesses.push(harness);
+
+		const largeModel = harness.getModel("large")!;
+		const now = Date.now() - 5_000;
+		harness.sessionManager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "old prompt" }],
+			timestamp: now,
+		});
+		harness.sessionManager.appendMessage({
+			...fauxAssistantMessage("old reply", { timestamp: now + 1 }),
+			api: largeModel.api,
+			provider: largeModel.provider,
+			model: largeModel.id,
+			usage: createUsage(4_000),
+		});
+		harness.sessionManager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "recent-prompt-".padEnd(100, "r") }],
+			timestamp: now + 2,
+		});
+		harness.sessionManager.appendMessage({
+			...fauxAssistantMessage("recent reply", { timestamp: now + 3 }),
+			api: largeModel.api,
+			provider: largeModel.provider,
+			model: largeModel.id,
+			usage: createUsage(8_000),
+		});
+		harness.session.agent.state.messages = harness.sessionManager.buildSessionContext().messages;
+
+		await harness.session.setModel(harness.getModel("small")!);
+		harness.setResponses([
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" }),
+			fauxAssistantMessage("should never be reached"),
+		]);
+
+		await expect(harness.session.prompt("do not send")).rejects.toThrow(
+			"Auto-compaction failed: Summarization failed: bad request",
+		);
+
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(getUserTexts(harness)).not.toContain("do not send");
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(1);
+		expect(harness.session.isIdle).toBe(true);
+	});
+
+	it("does not retry or re-compact when mid-run threshold compaction fails", async () => {
+		const largeTool: AgentTool = {
+			name: "large_result",
+			label: "Large result",
+			description: "Returns enough content to cross the threshold",
+			parameters: Type.Object({}),
+			execute: async () => ({ content: [{ type: "text", text: "x".repeat(8_000) }], details: {} }),
+		};
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 2_600, maxTokens: 100 }],
+			settings: {
+				compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 1_750 },
+				retry: { enabled: true, maxRetries: 2, baseDelayMs: 0 },
+			},
+			tools: [largeTool],
+		});
+		harnesses.push(harness);
+
+		harness.setResponses([
+			fauxAssistantMessage(`old-history:${"a".repeat(800)}`),
+			fauxAssistantMessage(fauxToolCall("large_result", {}), { stopReason: "toolUse" }),
+			// Fails the mid-run threshold compaction with text that also matches overflow/retryable patterns.
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+			fauxAssistantMessage("should never be reached"),
+		]);
+
+		await harness.session.prompt("seed history");
+		await harness.session.prompt("run tool");
+
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(1);
+		expect(harness.eventsOfType("auto_retry_start")).toHaveLength(0);
+		expect(harness.faux.state.callCount).toBe(3);
 	});
 });

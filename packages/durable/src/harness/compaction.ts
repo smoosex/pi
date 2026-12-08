@@ -1,7 +1,12 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { Draft } from "@earendil-works/chord/delta";
 import type { AssistantMessage, Message, ModelThinkingLevel, SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+import {
+	calculateContextTokens,
+	estimateMessageTokens,
+	estimateTextTokens,
+} from "@earendil-works/pi-ai/utils/estimate";
+import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 import { isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai/utils/retry";
 import { CompactionEntry } from "../entries.ts";
 import { defineTask } from "../tasks.ts";
@@ -54,6 +59,16 @@ export type SummaryRequest = {
 	tail: EntryId;
 	/** First entry kept verbatim; the summary's `head`. */
 	firstKept: EntryId;
+	/** Serialized part index already summarized when folding an oversized range in chunks. */
+	cursor?: number;
+	/** UTF-16 offset within `parts[cursor]` when a single message exceeds one chunk. */
+	charOffset?: number;
+	/** Rolling summary produced by earlier chunks. */
+	partial?: string;
+	/** Adaptive body character cap after a chunk triggers a provider context overflow. */
+	maxBodyChars?: number;
+	/** Number of overflow-driven chunk splits performed so far. */
+	splits?: number;
 };
 
 export type CompactionCheckpoint =
@@ -66,6 +81,13 @@ type Next = NextTaskState<CompactionCheckpoint, CompactionResult>;
 
 /** Longest tool result text a serialized summary source keeps. */
 const TOOL_RESULT_MAX_CHARS = 2000;
+const SUMMARY_CHARS_PER_TOKEN = 3.5;
+const MIN_RESERVE_WINDOW = 4096;
+const LARGE_WINDOW_SAFETY_THRESHOLD = 32_768;
+const SUMMARY_SAFETY_RATIO = 0.1;
+const MIN_CHUNK_BODY_TOKENS = 256;
+const MIN_OVERFLOW_SPLIT_CHARS = 4096;
+const MAX_OVERFLOW_SPLITS = 16;
 
 const SUMMARY_PREFIX =
 	"The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
@@ -171,12 +193,21 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 			// The context at `tail` is immutable, so this is the range `select` chose.
 			const view = await runtime.context(runtime.conversationId, context, { at: tail });
 			const cut = view.entries.findIndex((entry) => entry.id === firstKept);
+			const parts = serializeConversationParts(summarizedMessages(view, cut));
+			const maxBodyChars = summaryBodyCharBudget(
+				model.contextWindow,
+				maxTokens,
+				request.partial,
+				task.input.instructions,
+				request.maxBodyChars,
+			);
+			const chunk = nextSummaryChunk(parts, request.cursor ?? 0, request.charOffset ?? 0, maxBodyChars);
 			const now = runtime.now();
 			const messages: Message[] = [
 				{ role: "system", content: SUMMARIZATION_SYSTEM_PROMPT, timestamp: now },
 				{
 					role: "user",
-					content: [{ type: "text", text: summaryPrompt(summarizedMessages(view, cut), task.input.instructions) }],
+					content: [{ type: "text", text: summaryPrompt(chunk.text, task.input.instructions, request.partial) }],
 					timestamp: now,
 				},
 			];
@@ -194,8 +225,15 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 			// An abort mark or close: the abort invocation or the reopened task handles the committed state.
 			runtime.signal.throwIfAborted();
 			const summary = summaryText(message);
+			const contextWindow = model.contextWindow > 0 ? model.contextWindow : undefined;
+			const splitOnOverflow =
+				summary === undefined &&
+				isContextOverflow(message, contextWindow) &&
+				(request.splits ?? 0) < MAX_OVERFLOW_SPLITS &&
+				chunk.text.length > MIN_OVERFLOW_SPLIT_CHARS;
 			const policy = runtime.settings.retry;
 			const retry =
+				!splitOnOverflow &&
 				message.stopReason === "error" &&
 				isRetryableAssistantError(message) &&
 				policy.enabled &&
@@ -211,7 +249,41 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 					message.usage,
 				);
 				const live = await tx.doc(LiveDoc, runtime.conversationId);
-				if (summary !== undefined) return placeSummary(tx, runtime, current, live, firstKept, summary);
+				if (summary !== undefined) {
+					if (chunk.done) return placeSummary(tx, runtime, current, live, firstKept, summary);
+					const status = compactionStatus(live, runtime.taskId);
+					if (status !== undefined) {
+						status.attempt = 1;
+						delete status.retry;
+					}
+					const { charOffset: _charOffset, ...base } = request;
+					const next: SummaryRequest = {
+						...base,
+						attempt: 1,
+						cursor: chunk.nextCursor,
+						...(chunk.nextCharOffset === 0 ? {} : { charOffset: chunk.nextCharOffset }),
+						partial: summary,
+					};
+					return { status: "running", checkpoint: { phase: "summarize", ...next } };
+				}
+				if (splitOnOverflow) {
+					const status = compactionStatus(live, runtime.taskId);
+					if (status !== undefined) {
+						status.attempt = 1;
+						delete status.retry;
+					}
+					const nextMaxBodyChars = Math.min(
+						request.maxBodyChars ?? Number.POSITIVE_INFINITY,
+						Math.max(MIN_OVERFLOW_SPLIT_CHARS, Math.floor(chunk.text.length / 2)),
+					);
+					const next: SummaryRequest = {
+						...request,
+						attempt: 1,
+						maxBodyChars: nextMaxBodyChars,
+						splits: (request.splits ?? 0) + 1,
+					};
+					return { status: "running", checkpoint: { phase: "summarize", ...next } };
+				}
 				if (retry) {
 					const status = compactionStatus(live, runtime.taskId);
 					if (status !== undefined) status.retry = { from, at: until, error: message.errorMessage ?? "" };
@@ -393,10 +465,88 @@ function summaryFailure(message: AssistantMessage): string {
 	return "Summarization produced no text";
 }
 
-/** The summarizer's user message: the serialized conversation, the prompt, and any instructions. */
-function summaryPrompt(messages: readonly Message[], instructions: string | undefined): string {
+/** The summarizer's user message: the serialized conversation, optional rolling summary, prompt, and instructions. */
+function summaryPrompt(conversationText: string, instructions: string | undefined, partial?: string): string {
 	const focus = instructions === undefined ? "" : `\n\nAdditional focus: ${instructions}`;
-	return `<conversation>\n${serializeConversation(messages)}\n</conversation>\n\n${SUMMARIZATION_PROMPT}${focus}`;
+	const prior = partial === undefined ? "" : `<previous-summary>\n${partial}\n</previous-summary>\n\n`;
+	return `<conversation>\n${conversationText}\n</conversation>\n\n${prior}${SUMMARIZATION_PROMPT}${focus}`;
+}
+
+function summaryBodyCharBudget(
+	contextWindow: number,
+	maxTokens: number,
+	partial: string | undefined,
+	instructions: string | undefined,
+	adaptiveCap: number | undefined,
+): number {
+	let cap = adaptiveCap ?? Number.POSITIVE_INFINITY;
+	if (contextWindow >= MIN_RESERVE_WINDOW) {
+		const outputReserve = Math.min(Math.max(maxTokens, 0), Math.floor(contextWindow * 0.25));
+		const safetyMargin =
+			contextWindow >= LARGE_WINDOW_SAFETY_THRESHOLD ? Math.ceil(contextWindow * SUMMARY_SAFETY_RATIO) : 0;
+		const inputBudget = Math.max(1, contextWindow - safetyMargin - outputReserve);
+		const overheadTokens =
+			estimateTextTokens(SUMMARIZATION_SYSTEM_PROMPT) + estimateTextTokens(summaryPrompt("", instructions, partial));
+		const bodyBudget = inputBudget - overheadTokens;
+		if (bodyBudget >= MIN_CHUNK_BODY_TOKENS) {
+			cap = Math.min(cap, Math.floor(bodyBudget * SUMMARY_CHARS_PER_TOKEN));
+		}
+	}
+	return cap;
+}
+
+function nextSummaryChunk(
+	parts: readonly string[],
+	cursor: number,
+	charOffset: number,
+	maxBodyChars: number,
+): { text: string; nextCursor: number; nextCharOffset: number; done: boolean } {
+	if (cursor >= parts.length) {
+		return { text: "", nextCursor: parts.length, nextCharOffset: 0, done: true };
+	}
+	const current = parts[cursor]!;
+	const first = charOffset === 0 ? current : current.slice(charOffset);
+	if (!Number.isFinite(maxBodyChars)) {
+		const rest = parts.slice(cursor + 1);
+		return {
+			text: rest.length === 0 ? first : [first, ...rest].join("\n\n"),
+			nextCursor: parts.length,
+			nextCharOffset: 0,
+			done: true,
+		};
+	}
+	if (first.length > maxBodyChars) {
+		const head = sliceHead(first, maxBodyChars) || sliceHead(first, 2);
+		const nextOffset = charOffset + head.length;
+		const finishedPart = nextOffset >= current.length;
+		const nextCursor = finishedPart ? cursor + 1 : cursor;
+		return {
+			text: head,
+			nextCursor,
+			nextCharOffset: finishedPart ? 0 : nextOffset,
+			done: nextCursor >= parts.length,
+		};
+	}
+	const chunk = [first];
+	let chars = first.length;
+	let nextCursor = cursor + 1;
+	while (nextCursor < parts.length) {
+		const part = parts[nextCursor]!;
+		if (chars + 2 + part.length > maxBodyChars) break;
+		chunk.push(part);
+		chars += 2 + part.length;
+		nextCursor++;
+	}
+	return { text: chunk.join("\n\n"), nextCursor, nextCharOffset: 0, done: nextCursor >= parts.length };
+}
+
+function sliceHead(text: string, maxUnits: number): string {
+	const end = Math.max(0, maxUnits);
+	const prev = text.charCodeAt(end - 1);
+	const next = text.charCodeAt(end);
+	return prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff
+		? text.slice(0, end - 1)
+		: text.slice(0, end);
 }
 
 /**
@@ -405,7 +555,7 @@ function summaryPrompt(messages: readonly Message[], instructions: string | unde
  * the live context (a block that does not match its request is dropped), so including it can make the request larger
  * than the context it summarizes. Visible text, tool calls, and tool results record what happened.
  */
-export function serializeConversation(messages: readonly Message[]): string {
+function serializeConversationParts(messages: readonly Message[]): string[] {
 	const parts: string[] = [];
 	for (const message of messages) {
 		if (message.role === "user") {
@@ -429,7 +579,11 @@ export function serializeConversation(messages: readonly Message[]): string {
 			if (text.length > 0) parts.push(`[Tool result]: ${truncate(text, TOOL_RESULT_MAX_CHARS)}`);
 		}
 	}
-	return parts.join("\n\n");
+	return parts;
+}
+
+export function serializeConversation(messages: readonly Message[]): string {
+	return serializeConversationParts(messages).join("\n\n");
 }
 
 function contentText(content: string | readonly { readonly type: string; readonly text?: string }[]): string {
