@@ -213,7 +213,7 @@ function buildRequest(
 ): InteractionRequest {
 	const normalized = collapseSystemMessages(context);
 	const systemMessage = getInitialSystemMessage(normalized.messages);
-	const systemInstruction = systemMessage ? getSystemMessageText(systemMessage) : "";
+	const systemInstruction = systemMessage ? sanitizeSurrogates(getSystemMessageText(systemMessage)) : "";
 	const tools = getCurrentTools(normalized.messages);
 
 	const generationConfig: Interactions.GenerationConfig = {};
@@ -228,7 +228,7 @@ function buildRequest(
 		model: model.id,
 		store: false,
 		stream: true,
-		...(systemInstruction && { system_instruction: sanitizeSurrogates(systemInstruction) }),
+		...(systemInstruction && { system_instruction: systemInstruction }),
 		...(tools.length > 0 && {
 			tools: tools.map((tool) => ({
 				type: "function",
@@ -252,10 +252,13 @@ function convertMessages(model: Model<"google-interactions">, context: Transcrip
 
 	for (const message of messages) {
 		if (message.role === "user") {
-			const content =
+			// Google Interactions rejects `{ type: "text", text: "" }` with HTTP 400; filter after
+			// surrogate sanitization so lone-surrogate-only strings are dropped too.
+			const content = (
 				typeof message.content === "string"
 					? [{ type: "text" as const, text: sanitizeSurrogates(message.content) }]
-					: message.content.map(convertContent);
+					: message.content.map(convertContent)
+			).filter((block) => block.type !== "text" || block.text.length > 0);
 			if (content.length > 0) steps.push({ type: "user_input", content });
 		} else if (message.role === "assistant") {
 			// transformMessages already dropped thinking and tool-call signatures from other models.
@@ -263,17 +266,19 @@ function convertMessages(model: Model<"google-interactions">, context: Transcrip
 			for (const block of message.content) {
 				if (block.type === "thinking") {
 					signed ||= Boolean(block.thinkingSignature);
+					const summary = sanitizeSurrogates(block.thinking);
+					const hasSummary = summary.trim().length > 0;
+					if (!block.thinkingSignature && !hasSummary) continue;
 					steps.push({
 						type: "thought",
 						...(block.thinkingSignature && { signature: block.thinkingSignature }),
-						...(block.thinking.trim() && {
-							summary: [{ type: "text", text: sanitizeSurrogates(block.thinking) }],
-						}),
+						...(hasSummary && { summary: [{ type: "text", text: summary }] }),
 					});
 				} else if (block.type === "text") {
-					if (!block.text) continue;
+					const sanitized = sanitizeSurrogates(block.text);
+					if (!sanitized) continue;
 					const previous = steps.at(-1);
-					const text = { type: "text" as const, text: sanitizeSurrogates(block.text) };
+					const text = { type: "text" as const, text: sanitized };
 					if (previous?.type === "model_output") previous.content = [...(previous.content ?? []), text];
 					else steps.push({ type: "model_output", content: [text] });
 				} else if (block.type === "toolCall") {
@@ -289,21 +294,20 @@ function convertMessages(model: Model<"google-interactions">, context: Transcrip
 		} else if (message.role === "toolResult") {
 			// transformMessages already replaced images when the model does not support them.
 			const images = message.content.filter((c): c is ImageContent => c.type === "image");
-			const text = message.content
-				.filter((c): c is TextContent => c.type === "text")
-				.map((c) => c.text)
-				.join("\n");
+			const text = sanitizeSurrogates(
+				message.content
+					.filter((c): c is TextContent => c.type === "text")
+					.map((c) => c.text)
+					.join("\n"),
+			);
 			steps.push({
 				type: "function_result",
 				call_id: message.toolCallId,
 				name: message.toolName,
 				result:
 					images.length > 0
-						? [
-								...(text ? [{ type: "text" as const, text: sanitizeSurrogates(text) }] : []),
-								...images.map(convertContent),
-							]
-						: sanitizeSurrogates(text),
+						? [...(text ? [{ type: "text" as const, text }] : []), ...images.map(convertContent)]
+						: text,
 				...(message.isError && { is_error: true }),
 			});
 		}
